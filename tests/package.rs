@@ -41,11 +41,14 @@ fn configured(envs: &[(&'static str, &'static str)]) -> Application {
 }
 
 fn create() -> Application {
-    configured(&[("MCP_TOKEN", "secret")])
+    configured(&[("MCP_TOKEN", "secret-secret-secret-secret-secret")])
 }
 
 fn writable() -> Application {
-    configured(&[("MCP_TOKEN", "secret"), ("MCP_ALLOW_WRITES", "true")])
+    configured(&[
+        ("MCP_TOKEN", "secret-secret-secret-secret-secret"),
+        ("MCP_ALLOW_WRITES", "true"),
+    ])
 }
 
 fn local_only() -> Application {
@@ -58,7 +61,7 @@ fn call(id: u64, name: &str, arguments: Value) -> Value {
 
 async fn ask(app: &Application, message: Value) -> Value {
     app.post("/api/mcp")
-        .header("authorization", "Bearer secret")
+        .header("authorization", "Bearer secret-secret-secret-secret-secret")
         .json(&message)
         .await
         .assert_ok()
@@ -158,7 +161,7 @@ async fn with_writes_allowed_a_tool_that_writes_works_and_reports_what_went_wron
 #[laravel::test(app = create)]
 async fn a_notification_gets_no_answer_and_an_unknown_method_an_error(app: Application) {
     app.post("/api/mcp")
-        .header("authorization", "Bearer secret")
+        .header("authorization", "Bearer secret-secret-secret-secret-secret")
         .json(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
         .await
         .assert_status(202);
@@ -175,15 +178,12 @@ async fn a_notification_gets_no_answer_and_an_unknown_method_an_error(app: Appli
 async fn the_endpoint_needs_the_token(app: Application) {
     let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
 
-    app.post("/api/mcp")
-        .json(&message)
-        .await
-        .assert_unauthorized();
+    app.post("/api/mcp").json(&message).await.assert_not_found();
     app.post("/api/mcp")
         .header("authorization", "Bearer wrong")
         .json(&message)
         .await
-        .assert_unauthorized();
+        .assert_not_found();
 }
 
 #[laravel::test(app = local_only)]
@@ -271,4 +271,43 @@ async fn installing_writes_the_skills_and_adds_the_server_for_claude_code(app: A
         settings["mcpServers"]["other"]["command"], "other",
         "what was there stays"
     );
+}
+
+fn with_a_short_token() -> Application {
+    configured(&[("MCP_TOKEN", "short")])
+}
+
+#[laravel::test(app = with_a_short_token)]
+async fn a_token_that_can_be_guessed_opens_no_endpoint(app: Application) {
+    app.post("/api/mcp")
+        .header("authorization", "Bearer short")
+        .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .await
+        .assert_not_found();
+}
+
+fn for_the_office() -> Application {
+    configured(&[
+        ("MCP_TOKEN", "secret-secret-secret-secret-secret"),
+        ("MCP_ALLOW", "203.0.113.0/24"),
+    ])
+}
+
+#[laravel::test(app = for_the_office)]
+async fn the_endpoint_can_be_limited_to_addresses(app: Application) {
+    let ping = || json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+    let token = "Bearer secret-secret-secret-secret-secret";
+
+    app.post("/api/mcp")
+        .header("authorization", token)
+        .with_ip([203, 0, 113, 9])
+        .json(ping())
+        .await
+        .assert_ok();
+    app.post("/api/mcp")
+        .header("authorization", token)
+        .with_ip([198, 51, 100, 9])
+        .json(ping())
+        .await
+        .assert_not_found();
 }

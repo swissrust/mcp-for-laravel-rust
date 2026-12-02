@@ -2,7 +2,7 @@ use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 
-use crate::config::McpConfig;
+use crate::config::{McpConfig, SHORTEST_TOKEN};
 
 /// Registers the `mcp:serve` and `mcp:tools` commands, and with `MCP_TOKEN` set, the HTTP
 /// endpoint.
@@ -26,11 +26,14 @@ impl ServiceProvider for McpServiceProvider {
         crate::skill("mcp", include_str!("../skills/mcp/SKILL.md"));
 
         let config = app.config().section::<McpConfig>().clone();
-        if config
-            .token
-            .as_deref()
-            .is_some_and(|token| !token.trim().is_empty())
-        {
+        let token = config.token.as_deref().unwrap_or_default().trim().len();
+        if (1..SHORTEST_TOKEN).contains(&token) {
+            tracing::warn!(
+                target: "mcp",
+                "MCP_TOKEN is shorter than {SHORTEST_TOKEN} characters, which can be guessed. The HTTP endpoint stays off."
+            );
+        }
+        if token >= SHORTEST_TOKEN {
             app.routing().api(move |route| {
                 route.middleware(crate::http::authorize).group(|route| {
                     route.post(&config.path, crate::http::handle);

@@ -104,13 +104,23 @@ With `MCP_TOKEN` set, `POST /api/mcp` serves the same tools to clients that pres
 claude mcp add --transport http shop https://shop.example.com/api/mcp --header "Authorization: Bearer $MCP_TOKEN"
 ```
 
-Without a token there is no endpoint. Each request is answered with JSON; the server sends no events of its own, so it doesn't open a stream.
+Without a token there is no endpoint, and none with a token shorter than 32 characters either. Create one with `openssl rand -hex 32`.
+
+Whoever has the token can call every tool that is offered, so:
+
+- Serve the endpoint over HTTPS only, and treat the token like a password.
+- Limit it to the addresses that need it with `MCP_ALLOW`, such as your office or VPN. Behind a proxy, configure the framework's trusted proxies, or every request seems to come from the proxy.
+- Leave `MCP_ALLOW_WRITES` off unless an agent has to change something.
+- If only you, on your machine, talk to the application, don't set `MCP_TOKEN` at all: `mcp:serve` needs no network.
+
+Anyone without the token, or from another address, gets a `404` and a line in the log (target `mcp`). Each request is answered with JSON; the server sends no events of its own, so it doesn't open a stream.
 
 ## Configuration
 
 | Variable | Default | |
 | --- | --- | --- |
-| `MCP_TOKEN` | | The bearer token of the HTTP endpoint. Without one, there is no HTTP endpoint. |
+| `MCP_TOKEN` | | The bearer token of the HTTP endpoint, at least 32 characters. Without one, there is no HTTP endpoint. |
+| `MCP_ALLOW` | | The addresses and networks that may use the HTTP endpoint. Unset, the token alone decides. |
 | `MCP_PATH` | `/mcp` | The endpoint's path under the API prefix. |
 | `MCP_ALLOW_WRITES` | `false` | Whether tools marked with `.writes()` are offered. |
 
