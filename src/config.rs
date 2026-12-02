@@ -4,7 +4,7 @@ use laravel::config::Section;
 pub(crate) const SHORTEST_TOKEN: usize = 32;
 
 /// The package's configuration, read from the `MCP_*` environment variables.
-#[derive(Debug, Clone, Section)]
+#[derive(Clone, Section)]
 pub struct McpConfig {
     /// The token a client must present to use the HTTP endpoint: at least 32 random characters.
     /// Without one, or with a shorter one, there is no HTTP endpoint, only `mcp:serve`.
@@ -20,4 +20,11 @@ pub struct McpConfig {
     /// Whether tools that change something are offered. Off, agents can only read.
     #[env("MCP_ALLOW_WRITES", default = false)]
     pub allow_writes: bool,
+}
+
+/// The configuration holds secrets, so its debug form names none of its values.
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("McpConfig").finish_non_exhaustive()
+    }
 }

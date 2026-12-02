@@ -12,6 +12,10 @@ pub struct Server {
     allow_writes: bool,
 }
 
+/// How many messages one request may hold. Each may call a tool, and one request must not
+/// start hundreds of them.
+const LARGEST_BATCH: usize = 20;
+
 impl Server {
     /// A server that introduces itself with the application's name.
     pub fn new(name: impl Into<String>, allow_writes: bool) -> Self {
@@ -43,6 +47,13 @@ impl Server {
     /// no answer.
     pub async fn answer(&self, message: Value) -> Option<Value> {
         if let Value::Array(batch) = message {
+            if batch.len() > LARGEST_BATCH {
+                return Some(failure(
+                    Value::Null,
+                    -32600,
+                    "The batch holds more messages than the server answers at once.",
+                ));
+            }
             let mut answers = Vec::new();
             for message in batch {
                 answers.extend(self.answer_one(message).await);

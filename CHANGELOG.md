@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+Hardening from an audit of the package, and the first version numbered as stable. The audit found no vulnerability here.
+
+- A request holds 20 messages at most. Before, one request could start any number of tool calls.
+- `mcp:install` skips a skill whose name isn't a plain one, and leaves a `.mcp.json` alone that isn't a JSON object instead of panicking.
+- `McpConfig` no longer shows the token in its debug form.
+
 ## 0.1.1
 
 - The HTTP endpoint needs an `MCP_TOKEN` of at least 32 characters. With a shorter one it stays off, and a warning is logged.

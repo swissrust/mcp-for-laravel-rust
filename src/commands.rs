@@ -59,6 +59,17 @@ pub async fn install(console: &mut Console) -> laravel::Result<()> {
     let base = laravel::config::config().app.base_path.clone();
 
     for (name, contents) in crate::skills() {
+        // A skill's name becomes a directory, so it has to be a plain name.
+        if name.is_empty()
+            || !name.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            console.warn(format!(
+                "The skill `{name}` was skipped: its name isn't a plain one."
+            ));
+            continue;
+        }
         let directory = base.join(".agents/skills").join(&name);
         tokio::fs::create_dir_all(&directory).await?;
         tokio::fs::write(directory.join("SKILL.md"), contents).await?;
@@ -74,6 +85,11 @@ pub async fn install(console: &mut Console) -> laravel::Result<()> {
         })?,
         Err(_) => serde_json::json!({}),
     };
+    if !settings.is_object() {
+        return Err(
+            std::io::Error::other(".mcp.json isn't a JSON object, and was left alone.").into(),
+        );
+    }
     if !settings["mcpServers"].is_object() {
         settings["mcpServers"] = serde_json::json!({});
     }
