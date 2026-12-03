@@ -6,12 +6,52 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server for [Laravel for Rust](https://laravel.com/rust) applications. Register tools, and Claude Code and other AI agents can call them. The tools run inside your application, with its database, configuration, and services. Prompts give people ready-made instructions, and resources give agents something to read.
 
-```
-> How many orders did we get yesterday?
+You ask Claude Code how many orders came in yesterday. It can read your code, but not your data. To answer, it would need database credentials and a guess at your SQL, or you would write a second service that repeats what your application already knows. With this package you write the answer once, as a function inside the application:
 
-● app - orders_count (day: "2026-12-01")
-  ⎿ { "day": "2026-12-01", "orders": 12 }
+```rust
+use laravel::db;
+use laravel::prelude::*;
+use laravel::time::Timestamp;
+use mcp::Tool;
+use serde_json::json;
+
+mcp::register(
+    Tool::new("orders_count", "How many orders were placed on a day.")
+        .text("day", "The day, as YYYY-MM-DD.")
+        .handle(|arguments| async move {
+            let day = arguments["day"].as_str().unwrap_or_default().to_owned();
+            let from: Timestamp = format!("{day}T00:00:00Z").parse().map_err(|_| "The day must look like 2026-12-01.")?;
+            let until = from.plus(24.hours());
+            let orders = db::query!("SELECT COUNT(*) FROM orders WHERE created_at >= {from} AND created_at < {until}")
+                .scalar::<i64>()
+                .await
+                .map_err(|error| error.to_string())?
+                .unwrap_or(0);
+
+            Ok(json!({ "day": day, "orders": orders }))
+        }),
+);
 ```
+
+After `laravel mcp:install`, the agent finds the tool. Asked "How many orders did we get yesterday?" on 2 December, it calls `orders_count` with `{ "day": "2026-12-01" }` and gets:
+
+```json
+{ "day": "2026-12-01", "orders": 12 }
+```
+
+The query compares `created_at` with a range of two bound times, so it runs the same on SQLite, MySQL, and PostgreSQL. A day is a day in UTC.
+
+What you get over handing an agent the database, or writing a server by hand:
+
+| | |
+| --- | --- |
+| One place for the rules | A tool is a function of the application. It uses the same database connection, configuration, and services as your routes, so an agent counts orders the way the application does. |
+| An agent that can't break anything | Tools that change something are off until `MCP_ALLOW_WRITES=true`. Over HTTP, each token has a name and its own abilities, and a tool can be limited to so many calls a minute. |
+| Mistakes the agent can fix | Arguments are checked before your function runs. A wrong one is answered with a sentence, such as ``The argument `day` is required.``, and the agent calls again. |
+| A server that stays up | A tool has 60 seconds and one mebibyte for its answer. A function that panics fails its own call. Every call is a line in the log. |
+| Tests | `mcp::testing::tool("orders_count", json!({ "day": "2026-12-01" }))` calls a tool the way an agent would, without a client. |
+
+You don't need it for an agent that only reads and edits your code. And when a program calls, not a model, write an ordinary route: a tool's answer is made to be read by an agent.
 
 - [Installation](#installation)
 - [Tools](#tools): [arguments](#arguments), [typed arguments](#typed-arguments), [answers](#answers), [tools that change something](#tools-that-change-something), [hints for clients](#hints-for-clients), [conditions](#offering-something-only-sometimes)
@@ -44,7 +84,7 @@ Register the service provider in `src/app.rs`:
 ```rust
 Application::configure().with_providers(|providers| {
     providers.add(mcp::McpServiceProvider);
-});
+})
 ```
 
 Then set the application up for agents:
@@ -75,7 +115,7 @@ mcp::register(
 );
 ```
 
-The description is what an agent decides by, so say what the tool answers and when to use it. A name holds letters, digits, `_`, `-`, and `.`; a tool with another name isn't registered, and the log says so. `.title("Count orders")` gives it a name for people.
+The description is what an agent decides by, so say what the tool answers and when to use it. A name holds letters, digits, `_`, `-`, and `.`, and 128 characters at most; a tool with another name isn't registered, and the log says so. `.title("Count orders")` gives it a name for people.
 
 ### Arguments
 
@@ -165,6 +205,8 @@ Tool::new("orders_note", "Adds a note to an order.").integer("id", "The order's 
 
 Such tools aren't offered, and can't be called, unless `MCP_ALLOW_WRITES=true`. An agent that can only read can't break anything, so start there.
 
+While writes are off, `laravel mcp:tools` lists the tool as `writes, off (MCP_ALLOW_WRITES)`, and an agent that calls it anyway is told *There is no tool named `orders_note`.*
+
 ### Hints for clients
 
 Clients use these to decide whether to ask the person before a call. They are hints: what protects your data is `MCP_ALLOW_WRITES` and your handler.
@@ -184,14 +226,14 @@ Clients use these to decide whether to ask the person before a call. They are hi
 
 ```rust
 Tool::new("orders_forecast", "Forecasts next week's orders.")
-    .when(|| laravel::config::config().app.env != "production")
+    .when(|| !laravel::config::config().app.env.is_production())
 ```
 
 While it doesn't hold, the tool isn't listed and can't be called.
 
 ## Prompts
 
-A prompt is a ready-made instruction a person picks in their client. In Claude Code it shows up as a slash command, `/mcp__app__orders_review`. The application fills it with what it knows:
+A prompt is a ready-made instruction a person picks in their client. Claude Code shows the prompts of the server `app`, which is the name `mcp:install` gives it, as slash commands: `/mcp__app__orders_review`. The application fills a prompt with what it knows:
 
 ```rust
 use mcp::{Message, Prompt};
@@ -346,7 +388,7 @@ Tool::new("orders_total", "The total of a day's orders.")
     .handle(|_| async { Ok(json!({ "total": 1240, "currency": "CHF" })) })
 ```
 
-Clients and agents rely on the schema, so an answer that doesn't fit isn't passed on. The agent is told that the tool made a mistake, the log says which (`` `total` must be integer, but is a string ``), and your tests fail on it. The check covers types, `properties`, `required`, `items`, `enum`, `const`, `additionalProperties: false`, and the simple limits (`minimum`, `maxLength`, `minItems`, and their counterparts). Other keywords are passed over.
+Clients and agents rely on the schema, so an answer that doesn't fit isn't passed on. The agent and the log are told what doesn't fit (`` `total` must be integer, but is a string ``) and that it is a mistake in the tool, and your tests fail on it. The check covers types, `properties`, `required`, `items`, `enum`, `const`, `additionalProperties: false`, and the simple limits (`minimum`, `maxLength`, `minItems`, and their counterparts). Other keywords are passed over.
 
 ## Long-running tools
 
@@ -354,11 +396,11 @@ Clients and agents rely on the schema, so an answer that doesn't fit isn't passe
 
 ```rust
 Tool::new("orders_import", "Imports orders from a file.").handle(|arguments| async move {
-    let rows = read_rows(&arguments).await?;
+    let rows = read_rows(&arguments).await.map_err(|error| error.to_string())?;
     let total = rows.len() as f64;
 
     for (done, row) in rows.iter().enumerate() {
-        import(row).await?;
+        import(row).await.map_err(|error| error.to_string())?;
         mcp::progress(done as f64 + 1.0, Some(total), "Importing orders");
     }
 
@@ -406,7 +448,7 @@ Tool::new("orders_delete", "Deletes the orders of a day.")
                     .optional_text("reason", "Why, for the log"),
             )),
             Some(Answer::Accepted(form)) if form["sure"] == true => {
-                delete_orders(&day).await?;
+                delete_orders(&day).await.map_err(|error| error.to_string())?;
                 Ok(Reply::text(format!("The orders of {day} are deleted.")))
             }
             Some(_) => Ok(Reply::text("Nothing was deleted.")),
@@ -532,6 +574,27 @@ claude mcp add --transport http shop https://shop.example.com/api/mcp --header "
 
 Without a token there is no endpoint.
 
+One request is one JSON-RPC message, and one answer, shown here on several lines:
+
+```sh
+curl https://shop.example.com/api/mcp \
+  -H "Authorization: Bearer $MCP_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"orders_count","arguments":{"day":"2026-12-02"}}}'
+```
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "content": [{ "type": "text", "text": "{\n  \"day\": \"2026-12-02\",\n  \"orders\": 12\n}" }],
+    "isError": false,
+    "structuredContent": { "day": "2026-12-02", "orders": 12 }
+  }
+}
+```
+
 Who gets in, and what the others see:
 
 | Request | Answer |
@@ -554,9 +617,11 @@ A request is answered with one JSON object. When the client asked for progress, 
 To serve the protocol from a route of your own, hand the message to a server, with who is calling:
 
 ```rust
-use laravel::http::{Json, Response};
+use laravel::prelude::*;
 use mcp::{Caller, Exchange, Server};
 use serde_json::Value;
+
+use crate::models::User;
 
 pub async fn handle(user: Authenticated<User>, Json(message): Json<Value>) -> Response {
     let server = Server::new("Shop", false).instructions("Ask for one day at a time.");
@@ -652,12 +717,23 @@ Revisions 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05 are spo
 | `mcp:tools` | Lists the tools, prompts, and resources, and whether they are offered |
 | `mcp:inspector` | Opens the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) on the application, to try everything by hand. Needs Node.js, and downloads the inspector with `npx` |
 
+`mcp:tools` says for each tool whether agents are offered it:
+
+| Offered | |
+| --- | --- |
+| `reads` | Offered. It changes nothing |
+| `writes` | Offered. It changes something, and `MCP_ALLOW_WRITES` is on |
+| `writes, off (MCP_ALLOW_WRITES)` | Not offered until `MCP_ALLOW_WRITES=true` |
+| `off (its own condition)` | Not offered while its `.when` condition doesn't hold |
+
+It doesn't know who calls, so a tool that `.requires` an ability is listed as offered.
+
 ## Testing
 
 `mcp::testing` calls tools, prompts, and resources the way an agent would, without a client or a token:
 
 ```rust
-use serde_json::json;
+use laravel::testing::prelude::*;
 
 #[laravel::test]
 async fn orders_are_counted(_app: Application) {
@@ -690,8 +766,8 @@ The application has to be created first, so that its providers have registered w
 To test as somebody, and with a user who answers questions, use a client:
 
 ```rust
+use laravel::testing::prelude::*;
 use mcp::Caller;
-use serde_json::json;
 
 #[laravel::test]
 async fn only_finance_refunds(_app: Application) {
@@ -735,6 +811,21 @@ A package can ship instructions for coding agents, and `mcp:install` writes them
 mcp::skill("orders", include_str!("../skills/orders/SKILL.md"));
 ```
 
+Call it in the package's service provider. A skill is a Markdown file that starts with its name and with when to use it:
+
+```markdown
+---
+name: orders
+description: Works with the orders of the shop. Use when counting, refunding, or exporting orders.
+---
+
+# Orders
+
+Count orders with `orders::count(day)`, never with SQL of your own.
+```
+
+`laravel mcp:install` writes it to `.agents/skills/orders/SKILL.md` in the application, where coding agents look for skills. Run it again after a package was updated: the file is written anew. The name becomes a directory, so it holds letters, digits, `-`, and `_`; a skill with another name is skipped, and the command says so.
+
 ## Coming from Laravel MCP for PHP
 
 | Laravel MCP | Here |
@@ -775,7 +866,7 @@ Sampling (asking the client's model to write something) isn't supported; the pro
 | `POST /api/mcp` answers `404` | `MCP_TOKEN` is unset or shorter than 32 characters, the token is wrong, or the address isn't in `MCP_ALLOW` |
 | "It took longer than 60 seconds and was stopped." | Raise `MCP_TIMEOUT_SECONDS`, or let the tool answer with less |
 | "The answer is larger than … bytes" | Give the tool a filter or a page argument, or raise `MCP_LARGEST_ANSWER` |
-| A new tool doesn't show up in Claude Code | The server is started once per session. Restart it with `/mcp` |
+| A new tool doesn't show up in a client that is already connected | The client still talks to the server process it started before the change. Reconnect the server: in Claude Code with `/mcp`, or by starting a new session |
 | A tool isn't there for one token, but for another | It `.requires` an ability the token lacks. `MCP_TOKENS` says what each token may do |
 | `POST /api/mcp` answers `403` | The request names an `Origin` that isn't the application's own. List it in `MCP_ORIGINS` if it is a page of yours |
 | `POST /api/mcp` answers `400` with "Header mismatch" | A client of revision 2026-07-28 has to repeat the revision, the method, and the tool's name in the `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers. A proxy that drops them causes this |
