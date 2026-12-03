@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::registry::{self, Answer, Condition, Registry};
+use crate::registry::{self, Answer, Completer, Condition, Registry};
 use crate::reply::base64;
 
 type Handler = Arc<dyn Fn(Value) -> Answer<Body> + Send + Sync>;
@@ -42,6 +42,8 @@ pub struct Resource {
     last_modified: Option<String>,
     meta: Option<Value>,
     condition: Option<Condition>,
+    requires: Option<String>,
+    completers: Vec<(String, Completer)>,
     handler: Handler,
 }
 
@@ -60,6 +62,8 @@ impl Resource {
             last_modified: None,
             meta: None,
             condition: None,
+            requires: None,
+            completers: Vec::new(),
             handler: Arc::new(|_| Box::pin(async { Err("The resource is empty.".to_owned()) })),
         }
     }
@@ -115,6 +119,27 @@ impl Resource {
         self
     }
 
+    /// Offers the resource only to callers with an ability.
+    pub fn requires(mut self, ability: &str) -> Self {
+        self.requires = Some(ability.to_owned());
+        self
+    }
+
+    /// Suggests values for a placeholder of the resource's address, such as the `id` of
+    /// `shop://orders/{id}`. The function gets what was typed so far and the placeholders that
+    /// are already filled in.
+    pub fn complete<F, Fut>(mut self, placeholder: &str, suggest: F) -> Self
+    where
+        F: Fn(String, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<String>> + Send + 'static,
+    {
+        self.completers.push((
+            placeholder.to_owned(),
+            Arc::new(move |typed, known| Box::pin(suggest(typed, known))),
+        ));
+        self
+    }
+
     /// Offers the resource only while the condition holds.
     pub fn when(mut self, condition: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.condition = Some(Arc::new(condition));
@@ -155,6 +180,28 @@ impl Resource {
     /// Whether the resource is offered right now.
     pub fn is_offered(&self) -> bool {
         self.condition.as_ref().is_none_or(|condition| condition())
+    }
+
+    /// Whether a condition of its own decides if it is offered, which can change at any moment.
+    pub(crate) fn is_conditional(&self) -> bool {
+        self.condition.is_some()
+    }
+
+    /// The ability a caller needs for the resource, when it needs one.
+    pub fn required_ability(&self) -> Option<&str> {
+        self.requires.as_deref()
+    }
+
+    /// What suggests values for one of the address's placeholders.
+    pub(crate) fn completer(&self, placeholder: &str) -> Option<Completer> {
+        self.completers
+            .iter()
+            .find(|(name, _)| name == placeholder)
+            .map(|(_, completer)| Arc::clone(completer))
+    }
+
+    pub(crate) fn completes(&self) -> bool {
+        !self.completers.is_empty()
     }
 
     /// What stands in the placeholders when an address is this resource's, with the address

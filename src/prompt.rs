@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::registry::{self, Answer, Condition, Registry};
+use crate::registry::{self, Answer, Completer, Condition, Registry};
 
 type Handler = Arc<dyn Fn(Value) -> Answer<Vec<Message>> + Send + Sync>;
 
@@ -33,6 +33,8 @@ pub struct Prompt {
     arguments: Vec<(String, String, bool)>,
     meta: Option<Value>,
     condition: Option<Condition>,
+    requires: Option<String>,
+    completers: Vec<(String, Completer)>,
     handler: Handler,
 }
 
@@ -46,6 +48,8 @@ impl Prompt {
             arguments: Vec::new(),
             meta: None,
             condition: None,
+            requires: None,
+            completers: Vec::new(),
             handler: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
         }
     }
@@ -76,6 +80,42 @@ impl Prompt {
         self
     }
 
+    /// Offers the prompt only to callers with an ability.
+    pub fn requires(mut self, ability: &str) -> Self {
+        self.requires = Some(ability.to_owned());
+        self
+    }
+
+    /// Suggests values for an argument while a person types it. The function gets what was
+    /// typed so far and the arguments that are already filled in, and answers with what could
+    /// be meant, best first.
+    ///
+    /// ```
+    /// use mcp::Prompt;
+    ///
+    /// let prompt = Prompt::new("review", "Reviews a file of the project.")
+    ///     .argument("language", "The file's language.")
+    ///     .complete("language", |typed, _| async move {
+    ///         ["python", "php", "rust"]
+    ///             .into_iter()
+    ///             .filter(|language| language.starts_with(&typed))
+    ///             .map(str::to_owned)
+    ///             .collect()
+    ///     });
+    /// # let _ = prompt;
+    /// ```
+    pub fn complete<F, Fut>(mut self, argument: &str, suggest: F) -> Self
+    where
+        F: Fn(String, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<String>> + Send + 'static,
+    {
+        self.completers.push((
+            argument.to_owned(),
+            Arc::new(move |typed, known| Box::pin(suggest(typed, known))),
+        ));
+        self
+    }
+
     /// Offers the prompt only while the condition holds.
     pub fn when(mut self, condition: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.condition = Some(Arc::new(condition));
@@ -100,6 +140,28 @@ impl Prompt {
     /// Whether the prompt is offered right now.
     pub fn is_offered(&self) -> bool {
         self.condition.as_ref().is_none_or(|condition| condition())
+    }
+
+    /// Whether a condition of its own decides if it is offered, which can change at any moment.
+    pub(crate) fn is_conditional(&self) -> bool {
+        self.condition.is_some()
+    }
+
+    /// The ability a caller needs for the prompt, when it needs one.
+    pub fn required_ability(&self) -> Option<&str> {
+        self.requires.as_deref()
+    }
+
+    /// What suggests values for one of the prompt's arguments.
+    pub(crate) fn completer(&self, argument: &str) -> Option<Completer> {
+        self.completers
+            .iter()
+            .find(|(name, _)| name == argument)
+            .map(|(_, completer)| Arc::clone(completer))
+    }
+
+    pub(crate) fn completes(&self) -> bool {
+        !self.completers.is_empty()
     }
 
     pub(crate) async fn get(&self, arguments: Value) -> Result<Value, String> {

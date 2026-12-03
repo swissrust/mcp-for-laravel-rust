@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ pub struct Tool {
     closed_world: bool,
     meta: Option<Value>,
     condition: Option<Condition>,
+    requires: Option<String>,
+    limit: Option<(u32, Duration)>,
     handler: Handler,
 }
 
@@ -60,6 +63,8 @@ impl Tool {
             closed_world: false,
             meta: None,
             condition: None,
+            requires: None,
+            limit: None,
             handler: Arc::new(|_| Box::pin(async { Err("The tool does nothing yet.".to_owned()) })),
         }
     }
@@ -210,6 +215,34 @@ impl Tool {
         self
     }
 
+    /// Offers the tool only to callers with an ability, such as `orders.refund`. Callers
+    /// without it don't see the tool, and can't call it.
+    ///
+    /// A caller's abilities come with its token: from `MCP_TOKENS`, or from the function given
+    /// to [`authenticate_with`](crate::authenticate_with). `MCP_TOKEN`'s owner and the
+    /// developer at the terminal may do everything.
+    pub fn requires(mut self, ability: &str) -> Self {
+        self.requires = Some(ability.to_owned());
+        self
+    }
+
+    /// Lets one caller call the tool only so many times in a span of time. A call too many is
+    /// answered with how long to wait.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use mcp::Tool;
+    ///
+    /// let tool = Tool::new("reports_export", "Exports the month's report.")
+    ///     .limit(5, Duration::from_secs(60));
+    /// # let _ = tool;
+    /// ```
+    pub fn limit(mut self, times: u32, per: Duration) -> Self {
+        self.limit = Some((times, per));
+        self
+    }
+
     /// Offers the tool only while the condition holds. It is asked each time agents list or
     /// call tools, so it can follow a feature flag or the environment.
     pub fn when(mut self, condition: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -271,6 +304,21 @@ impl Tool {
         &self.name
     }
 
+    /// The ability a caller needs for the tool, when it needs one.
+    pub fn required_ability(&self) -> Option<&str> {
+        self.requires.as_deref()
+    }
+
+    /// How often one caller may call the tool, and in how much time, when that is limited.
+    pub fn call_limit(&self) -> Option<(u32, Duration)> {
+        self.limit
+    }
+
+    /// What the tool says its answer looks like, when it says so.
+    pub(crate) fn output_schema(&self) -> Option<&Value> {
+        self.output.as_ref()
+    }
+
     /// Whether the tool changes something.
     pub fn changes_something(&self) -> bool {
         self.writes
@@ -279,6 +327,11 @@ impl Tool {
     /// Whether the tool is offered right now, as far as its own condition goes.
     pub fn is_offered(&self) -> bool {
         self.condition.as_ref().is_none_or(|condition| condition())
+    }
+
+    /// Whether a condition of its own decides if it is offered, which can change at any moment.
+    pub(crate) fn is_conditional(&self) -> bool {
+        self.condition.is_some()
     }
 
     pub(crate) async fn call(&self, arguments: Value) -> Result<Reply, String> {

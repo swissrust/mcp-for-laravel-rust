@@ -17,7 +17,14 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Laravel 
 - [Tools](#tools): [arguments](#arguments), [typed arguments](#typed-arguments), [answers](#answers), [tools that change something](#tools-that-change-something), [hints for clients](#hints-for-clients), [conditions](#offering-something-only-sometimes)
 - [Prompts](#prompts)
 - [Resources](#resources)
-- [Serving](#serving): [standard input and output](#standard-input-and-output), [HTTP](#http)
+- [Who is calling](#who-is-calling): [tokens](#tokens), [your own users](#your-own-users), [what a tool needs](#what-a-tool-needs), [limits](#how-often-a-caller-may-call)
+- [Answers that keep their promise](#answers-that-keep-their-promise)
+- [Long-running tools](#long-running-tools): [progress](#progress), [when the client gives up](#when-the-client-gives-up)
+- [Asking the user](#asking-the-user)
+- [Suggestions while typing](#suggestions-while-typing)
+- [Telling clients what changed](#telling-clients-what-changed)
+- [More than one server](#more-than-one-server)
+- [Serving](#serving): [standard input and output](#standard-input-and-output), [HTTP](#http), [OAuth](#oauth), [protocol revisions](#protocol-revisions)
 - [Limits that protect the server](#limits-that-protect-the-server)
 - [Configuration](#configuration)
 - [Commands](#commands)
@@ -256,7 +263,244 @@ The handler gets a JSON object with what stands in each placeholder, and the add
 | `.for_the_user()`, `.for_the_assistant()` | Who it is meant for |
 | `.priority(0.0..=1.0)` | How much it matters, from "may be left out" to "needed" |
 | `.last_modified(time)` | When it last changed, as an ISO 8601 time |
-| `.meta(json)`, `.when(condition)` | As for tools |
+| `.meta(json)`, `.when(condition)`, `.requires(ability)` | As for tools |
+| `.complete(placeholder, ..)` | [Suggestions](#suggestions-while-typing) for a placeholder of the address |
+
+## Who is calling
+
+Over standard input and output, the caller is you, at your terminal, and may do everything. Over HTTP, every request comes with a token, and the token decides who the caller is and what they may do.
+
+### Tokens
+
+`MCP_TOKEN` is the token that may do everything. `MCP_TOKENS` adds more, each with a name and abilities:
+
+```ini
+MCP_TOKEN=<32 random characters or more>
+MCP_TOKENS="support=<token>:orders.read customers.*, ci=<token>:reports.export"
+```
+
+An entry is `name=token`, then `:` and the abilities, separated by spaces. An ability that ends in `.*` covers everything under it, and `*` covers everything. A token without abilities reaches only tools that need none. Create tokens with `openssl rand -hex 32`; shorter ones than 32 characters open nothing.
+
+### Your own users
+
+For tokens that aren't in the configuration, such as your users' API tokens, say who a token belongs to:
+
+```rust
+use mcp::Caller;
+
+mcp::authenticate_with(|token| async move {
+    let user = User::find_by_api_token(&token).await?;
+
+    Some(Caller::new(user.id.to_string()).allow(user.abilities()))
+});
+```
+
+Return `None` for a token you don't know. With [Permission for Laravel Rust](https://crates.io/crates/permission-for-laravel-rust), the abilities are the user's permissions: `user.abilities().await.ok()?.permissions()`.
+
+When only this function knows tokens, turn the endpoint on with `MCP_HTTP=true`.
+
+### What a tool needs
+
+```rust
+mcp::register(
+    Tool::new("orders_refund", "Refunds an order.")
+        .integer("order", "The order's ID.")
+        .writes()
+        .requires("orders.refund")
+        .handle(|arguments| async move {
+            let caller = mcp::caller().ok_or("Nobody is calling.")?;
+            tracing::info!(by = caller.name(), order = %arguments["order"], "refunding");
+
+            Ok(json!({ "refunded": arguments["order"] }))
+        }),
+);
+```
+
+A caller without the ability doesn't see the tool in the list, and calling it is answered like a typo: *There is no tool named `orders_refund`.* Nothing tells them that it exists. Prompts and resources take `.requires` too.
+
+`mcp::caller()` gives a handler the caller: its `name()`, and `can("ability")` for finer checks inside one tool.
+
+### How often a caller may call
+
+```rust
+use std::time::Duration;
+
+Tool::new("reports_export", "Exports the month's report.")
+    .limit(5, Duration::from_secs(60))
+```
+
+A sixth call within the minute is answered with how long to wait, as a tool error the agent can read. Each caller has calls of its own. `MCP_CALLS_PER_MINUTE` sets a limit over all tools of a caller.
+
+## Answers that keep their promise
+
+A tool that says what its answer looks like is held to it:
+
+```rust
+Tool::new("orders_total", "The total of a day's orders.")
+    .text("day", "The day, as YYYY-MM-DD.")
+    .output(json!({
+        "type": "object",
+        "properties": { "total": { "type": "integer" }, "currency": { "type": "string" } },
+        "required": ["total", "currency"],
+    }))
+    .handle(|_| async { Ok(json!({ "total": 1240, "currency": "CHF" })) })
+```
+
+Clients and agents rely on the schema, so an answer that doesn't fit isn't passed on. The agent is told that the tool made a mistake, the log says which (`` `total` must be integer, but is a string ``), and your tests fail on it. The check covers types, `properties`, `required`, `items`, `enum`, `const`, `additionalProperties: false`, and the simple limits (`minimum`, `maxLength`, `minItems`, and their counterparts). Other keywords are passed over.
+
+## Long-running tools
+
+### Progress
+
+```rust
+Tool::new("orders_import", "Imports orders from a file.").handle(|arguments| async move {
+    let rows = read_rows(&arguments).await?;
+    let total = rows.len() as f64;
+
+    for (done, row) in rows.iter().enumerate() {
+        import(row).await?;
+        mcp::progress(done as f64 + 1.0, Some(total), "Importing orders");
+    }
+
+    Ok(json!({ "imported": rows.len() }))
+})
+```
+
+A client that asked for progress shows it; for the others, `mcp::progress` does nothing. Over HTTP the server then answers on a stream: the progress first, the answer last.
+
+### When the client gives up
+
+A tool is stopped when its client cancels the call (over standard input and output), hangs up on a streamed answer (over HTTP), or when `MCP_TIMEOUT_SECONDS` runs out. It stops at its next `.await`, so a handler that is `async` all the way needs no code for this.
+
+A handler that does a lot between two `.await`s can ask:
+
+```rust
+for chunk in chunks {
+    if mcp::is_cancelled() {
+        return Err("Stopped.".to_owned());
+    }
+    crunch(chunk);
+}
+```
+
+What a stopped handler already wrote stays written. Make a tool that changes several things do it in a transaction.
+
+## Asking the user
+
+A tool can ask the person at the client something before it goes on: to confirm, to choose, to fill in what is missing.
+
+```rust
+use mcp::{Answer, Form, Reply};
+
+Tool::new("orders_delete", "Deletes the orders of a day.")
+    .text("day", "The day, as YYYY-MM-DD.")
+    .destructive()
+    .handle(|arguments| async move {
+        let day = arguments["day"].as_str().unwrap_or_default().to_owned();
+
+        match mcp::answer("confirm") {
+            None => Ok(Reply::ask(
+                "confirm",
+                Form::new(format!("Delete all orders of {day}?"))
+                    .flag("sure", "Yes, delete them")
+                    .optional_text("reason", "Why, for the log"),
+            )),
+            Some(Answer::Accepted(form)) if form["sure"] == true => {
+                delete_orders(&day).await?;
+                Ok(Reply::text(format!("The orders of {day} are deleted.")))
+            }
+            Some(_) => Ok(Reply::text("Nothing was deleted.")),
+        }
+    })
+```
+
+How it goes:
+
+1. The agent calls the tool. `mcp::answer("confirm")` is `None`, so the tool answers with a question.
+2. The client shows the form to the person.
+3. The client calls the tool again, with what the person did. `mcp::answer("confirm")` is now `Accepted` with the form's fields, `Declined`, or `Cancelled`.
+
+The tool runs **from its start** the second time, so do nothing that changes something before the question is answered.
+
+| A form's fields | |
+| --- | --- |
+| `.text(name, title)`, `.optional_text` | A text |
+| `.number`, `.integer` | A number |
+| `.flag(name, title)` | Yes or no. Starts as no |
+| `.choice(name, title, &["a", "b"])` | One of a few |
+
+The server keeps nothing between the question and the answer. The client carries a small signed text back, which is only good for 15 minutes, for the same caller, and for the same tool with the same arguments. An answer can't be replayed onto another call: confirming the deletion of one day doesn't confirm another.
+
+> Never ask for a password, a token, or a card number in a form. What the person types passes through the client and the model.
+
+Not every client can ask its user: clients of [earlier revisions](#protocol-revisions) can't, and newer ones say whether they can. `mcp::can_ask()` tells a handler; a tool that asks anyway gets an error that says the client can't.
+
+## Suggestions while typing
+
+A prompt can suggest values for its arguments while a person types them:
+
+```rust
+mcp::prompt(
+    Prompt::new("review", "Reviews a file of the project.")
+        .argument("language", "The file's language.")
+        .argument("framework", "The framework it uses.")
+        .complete("language", |typed, _| async move {
+            ["php", "python", "rust"]
+                .into_iter()
+                .filter(|language| language.starts_with(&typed))
+                .map(str::to_owned)
+                .collect()
+        })
+        .complete("framework", |typed, known| async move {
+            // `known` holds the arguments that are filled in already.
+            frameworks_of(known["language"].as_str())
+                .into_iter()
+                .filter(|framework| framework.starts_with(&typed))
+                .collect()
+        })
+        .handle(review),
+);
+```
+
+The function gets what was typed so far and answers with what could be meant, best first. Up to 100 suggestions are sent. A resource with `{placeholders}` in its address takes `.complete("placeholder", ..)` the same way.
+
+## Telling clients what changed
+
+A client can listen, and is then told when the tools it is offered change, or when a resource it watches has new content:
+
+```rust
+mcp::tools_changed();
+mcp::prompts_changed();
+mcp::resources_changed();
+mcp::resource_updated("shop://settings");
+```
+
+Call them where the change happens: after a feature flag turned that a tool's `.when` asks about, or after the record behind a resource was saved. Clients that listen ask again; nobody listening costs nothing.
+
+They reach the clients of the process that calls them. With several processes or servers, a client is told by the one it is connected to.
+
+## More than one server
+
+By default an application has one server, which offers everything. An endpoint is another one, with its own address and its own part of the tools:
+
+```rust
+use mcp::Endpoint;
+
+mcp::endpoint(
+    Endpoint::new("support")
+        .only(["orders_*", "customers_find"])
+        .requires("support")
+        .instructions("Look up orders and customers. Never share payment details."),
+);
+```
+
+| | |
+| --- | --- |
+| `.only([..])` | The tools, prompts, and resources it offers: names, or the start of names with `*` |
+| `.requires(ability)` | Who may use it at all. Everybody else gets a `404` |
+| `.instructions(text)` | What it tells agents it is for |
+
+It answers at `/api/mcp/support`, and from the terminal with `laravel mcp:serve --endpoint support`. What a tool `.requires` still holds inside an endpoint.
 
 ## Serving
 
@@ -276,40 +520,97 @@ The handler gets a JSON object with what stands in each placeholder, and the add
 
 In production, point the command at your built binary instead.
 
+Requests are worked on side by side, so a long tool doesn't hold up a short one, and a client can cancel a request while it runs.
+
 ### HTTP
 
-With `MCP_TOKEN` set, `POST /api/mcp` serves the same tools, prompts, and resources to clients that present the token:
+With a token set, `POST /api/mcp` serves the same tools, prompts, and resources to clients that present one:
 
 ```sh
 claude mcp add --transport http shop https://shop.example.com/api/mcp --header "Authorization: Bearer $MCP_TOKEN"
 ```
 
-Without a token there is no endpoint, and none with a token shorter than 32 characters either. Create one with `openssl rand -hex 32`.
+Without a token there is no endpoint.
 
-Whoever has the token can call every tool that is offered, so:
+Who gets in, and what the others see:
 
-- Serve the endpoint over HTTPS only, and treat the token like a password.
-- Limit it to the addresses that need it with `MCP_ALLOW`, such as your office or VPN. Behind a proxy, configure the framework's trusted proxies, or every request seems to come from the proxy.
+| Request | Answer |
+| --- | --- |
+| No token, or one nobody knows | `404`, and a line in the log (target `mcp`). Nothing tells that there is a server |
+| From an address outside `MCP_ALLOW` | `404` |
+| From a web page of another site (an `Origin` that isn't the application's own or in `MCP_ORIGINS`) | `403` |
+| `GET` or `DELETE` | `405`: the server has neither a stream of its own nor sessions |
+
+So:
+
+- Serve the endpoint over HTTPS only, and treat tokens like passwords.
+- Give each client a token of its own in `MCP_TOKENS`, with only the abilities it needs. Keep `MCP_TOKEN`, which may do everything, for yourself.
+- Limit the endpoint to the addresses that need it with `MCP_ALLOW`, such as your office or VPN. Behind a proxy, configure the framework's trusted proxies, or every request seems to come from the proxy.
 - Leave `MCP_ALLOW_WRITES` off unless an agent has to change something.
-- If only you, on your machine, talk to the application, don't set `MCP_TOKEN` at all: `mcp:serve` needs no network.
+- If only you, on your machine, talk to the application, set no token at all: `mcp:serve` needs no network.
 
-Anyone without the token, or from another address, gets a `404` and a line in the log (target `mcp`). Each request is answered with JSON; the server sends no events of its own, so it doesn't open a stream.
+A request is answered with one JSON object. When the client asked for progress, or listens for changes, the answer is a stream of events (`text/event-stream`), which ends with the answer.
 
-For per-user access, put your own middleware in front of your own route and hand the message to the server:
+To serve the protocol from a route of your own, hand the message to a server, with who is calling:
 
 ```rust
 use laravel::http::{Json, Response};
+use mcp::{Caller, Exchange, Server};
 use serde_json::Value;
 
-pub async fn handle(Json(message): Json<Value>) -> Response {
-    let server = mcp::Server::new("Shop", false).instructions("Ask for one day at a time.");
+pub async fn handle(user: Authenticated<User>, Json(message): Json<Value>) -> Response {
+    let server = Server::new("Shop", false).instructions("Ask for one day at a time.");
+    let caller = Caller::new(user.id.to_string()).allow(["orders.read"]);
 
-    match server.answer(message).await {
+    match server.answer_for(message, &Exchange::from(caller)).await {
         Some(answer) => Response::new(answer.to_string()).with_header("content-type", "application/json"),
         None => Response::new("").with_status(202),
     }
 }
 ```
+
+### OAuth
+
+Clients such as Claude.ai connect to a server without a token you copied: they find out where to get one, send the person there to sign in, and come back with an access token. The server's part in that is to say where, and to check the token:
+
+```ini
+MCP_AUTHORIZATION_SERVERS=https://auth.example.com
+MCP_SCOPES="orders.read orders.refund"
+```
+
+```rust
+mcp::authenticate_with(|token| async move {
+    let claims = verify_access_token(&token).await?;
+
+    Some(Caller::new(claims.subject).allow(claims.scopes))
+});
+```
+
+With `MCP_AUTHORIZATION_SERVERS` set:
+
+- A request without a known token gets a `401` with a `WWW-Authenticate` header that points at the server's metadata.
+- The metadata (RFC 9728) is served at `/.well-known/oauth-protected-resource/api/mcp` and at `/.well-known/oauth-protected-resource`. It names the authorization servers and the scopes.
+- A token that is known but lacks what an endpoint `.requires` gets a `403` that names the scope.
+
+Checking the token is your function's job, and so is the part that makes this safe: the signature, the expiry, and that the token was **issued for this server** (its audience). A token that was issued for another service must not be let in.
+
+This package is not an authorization server, and it ships no JWT library. Use the one your identity provider gives you.
+
+### Protocol revisions
+
+The protocol changed its shape in revision 2026-07-28: a client no longer introduces itself once, but says in every request which revision it speaks. The server answers both generations on the same endpoint, and tells them apart by the request:
+
+| | Up to 2025-11-25 | Since 2026-07-28 |
+| --- | --- | --- |
+| Start | `initialize` | None: every request carries its revision |
+| What the server is | The answer to `initialize` | `server/discover` |
+| Lists | Page by page | Page by page, and they say how long clients may keep them |
+| Progress, cancellation | Yes | Yes |
+| Asking the user | No | Yes |
+| Listening for changes | No | Yes |
+| Batches of messages | Yes, up to 20 | No |
+
+Revisions 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05 are spoken. A client that names another is told which exist.
 
 ## Limits that protect the server
 
@@ -317,28 +618,37 @@ pub async fn handle(Json(message): Json<Value>) -> Response {
 | --- | --- |
 | Time | A tool, prompt, or resource gets `MCP_TIMEOUT_SECONDS` (60). After that it is stopped, and the agent is told. |
 | Size | An answer holds `MCP_LARGEST_ANSWER` bytes at most (1 MiB). A larger one is replaced by a message that tells the agent to filter or page, instead of filling its context. |
+| Calls | A tool's `.limit`, and `MCP_CALLS_PER_MINUTE` over all tools, hold for each caller. |
+| Lists | A list is sent in pages of `MCP_PAGE_SIZE` (100). |
 | Panics | A handler that panics fails its own call. The agent gets a plain message, the log gets the details, and the server keeps answering. |
-| Batches | One request holds 20 messages at most. |
-| Log | Every tool call is logged with target `mcp`: the tool, whether it writes, whether it failed, and how long it took. Arguments aren't logged, since they may hold personal data. |
+| Batches | One request of an earlier revision holds 20 messages at most. |
+| Log | Every tool call is logged with target `mcp`: the tool, the caller, whether it writes, whether it failed, and how long it took. Arguments aren't logged, since they may hold personal data. |
 
 ## Configuration
 
 | Variable | Default | |
 | --- | --- | --- |
-| `MCP_TOKEN` | | The bearer token of the HTTP endpoint, at least 32 characters. Without one, there is no HTTP endpoint. |
+| `MCP_TOKEN` | | A bearer token whose owner may do everything, at least 32 characters. |
+| `MCP_TOKENS` | | More tokens with names and abilities: `name=token:ability ability, ..`. |
+| `MCP_HTTP` | On with a token or an authorization server | Whether there is an HTTP endpoint. Turn it on when only `mcp::authenticate_with` knows the tokens. |
 | `MCP_ALLOW` | | The addresses and networks that may use the HTTP endpoint. Unset, the token alone decides. |
+| `MCP_ORIGINS` | | The origins of web pages that may call the endpoint from a browser, such as `https://claude.ai`. |
 | `MCP_PATH` | `/mcp` | The endpoint's path under the API prefix. |
 | `MCP_ALLOW_WRITES` | `false` | Whether tools that write are offered. |
-| `MCP_INSTRUCTIONS` | | What the server is for and how to use it, in a few sentences. Clients hand it to the model when they connect. |
+| `MCP_INSTRUCTIONS` | | What the server is for and how to use it, in a few sentences. |
 | `MCP_TIMEOUT_SECONDS` | `60` | How long a tool, prompt, or resource may take. |
 | `MCP_LARGEST_ANSWER` | `1048576` | How many bytes one answer may hold. |
+| `MCP_PAGE_SIZE` | `100` | How many tools, prompts, or resources one page of a list holds. |
+| `MCP_CALLS_PER_MINUTE` | `0` | How many tools one caller may call a minute. `0` sets no limit. |
+| `MCP_AUTHORIZATION_SERVERS` | | The OAuth authorization servers whose tokens the endpoint takes. |
+| `MCP_SCOPES` | | The scopes clients can ask the authorization server for. |
 
 ## Commands
 
 | Command | |
 | --- | --- |
 | `mcp:install` | Writes the skills and adds the server for Claude Code, and for Cursor and VS Code if the application has their directory |
-| `mcp:serve` | Serves over standard input and output |
+| `mcp:serve` | Serves over standard input and output. `--endpoint name` serves [one endpoint](#more-than-one-server) |
 | `mcp:tools` | Lists the tools, prompts, and resources, and whether they are offered |
 | `mcp:inspector` | Opens the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) on the application, to try everything by hand. Needs Node.js, and downloads the inspector with `npx` |
 
@@ -377,6 +687,46 @@ async fn a_day_is_required(_app: Application) {
 
 The application has to be created first, so that its providers have registered what you call: take `app` in the test, even if you don't use it.
 
+To test as somebody, and with a user who answers questions, use a client:
+
+```rust
+use mcp::Caller;
+use serde_json::json;
+
+#[laravel::test]
+async fn only_finance_refunds(_app: Application) {
+    let support = mcp::testing::client().acting_as(Caller::new("support").allow(["orders.read"]));
+    let finance = mcp::testing::client().acting_as(Caller::new("finance").allow(["orders.*"]));
+
+    assert!(!support.tools().await.contains(&"orders_refund".to_owned()));
+    support.tool("orders_refund", json!({ "order": 7 })).await.assert_has_errors();
+    finance.tool("orders_refund", json!({ "order": 7 })).await.assert_ok();
+}
+
+#[laravel::test]
+async fn deleting_asks_first(_app: Application) {
+    let unsure = mcp::testing::client().declining("confirm");
+    unsure.tool("orders_delete", json!({ "day": "2026-12-03" })).await.assert_see("Nothing was deleted.");
+
+    let sure = mcp::testing::client().answering("confirm", json!({ "sure": true }));
+    sure.tool("orders_delete", json!({ "day": "2026-12-03" })).await.assert_see("are deleted");
+}
+```
+
+| | |
+| --- | --- |
+| `testing::client()` | A client that may do everything |
+| `.acting_as(caller)` | Makes it somebody |
+| `.answering(key, fields)`, `.declining(key)` | What its user does with a question. The client goes back and forth as a real one does |
+| `.of(server)` | Asks another server, such as an endpoint's |
+| `.tool`, `.prompt`, `.resource` | As above |
+| `.tools()` | The names of the tools it is offered, over all pages |
+| `.complete(prompt, argument, typed)` | What is suggested for an argument |
+| `.request(method, params)` | Any request of the protocol |
+| `.question(key)`, `.error()` on an answer | The form a tool asked with; the protocol's error |
+
+A tool whose answer doesn't fit its `.output` schema fails `assert_ok`, so a schema that drifted from the code is found by the tool's own test.
+
 ## Skills for packages
 
 A package can ship instructions for coding agents, and `mcp:install` writes them into the application:
@@ -401,18 +751,20 @@ mcp::skill("orders", include_str!("../skills/orders/SKILL.md"));
 | `Resource`, `#[Uri]`, `#[MimeType]`, `HasUriTemplate` | `Resource::new(..).uri(..).mime_type(..)`, with `{placeholders}` for a template |
 | `#[Audience]`, `#[Priority]`, `#[LastModified]` | `.for_the_user`, `.for_the_assistant`, `.priority`, `.last_modified` |
 | `#[Instructions]` | `MCP_INSTRUCTIONS`, or `Server::instructions` |
-| `Mcp::local`, `Mcp::web` | `mcp:serve`, and `POST /api/mcp` with `MCP_TOKEN` |
+| `Mcp::local`, `Mcp::web` | `mcp:serve`, and `POST /api/mcp` with a token; more servers with `mcp::endpoint` |
+| `$request->user()`, `->can(..)` in a tool | `mcp::caller()`, `.requires(ability)` |
+| `$response->notification('progress', ..)`, streaming | `mcp::progress(..)` |
+| Completions | `.complete(argument, ..)` on a prompt or a resource |
+| Sanctum and Passport guards | `MCP_TOKENS`, `mcp::authenticate_with`, and `MCP_AUTHORIZATION_SERVERS` |
 | `mcp:inspector` | `mcp:inspector` |
 | `Server::tool(..)->assertOk()->assertSee(..)` | `mcp::testing::tool(..).await.assert_ok().assert_see(..)` |
 
 What Laravel MCP has and this package doesn't:
 
-- **Streaming answers and progress notifications.** Each call gets one answer.
-- **OAuth and Sanctum.** The HTTP endpoint has one bearer token. For anything else, use your own route and middleware, as shown under [HTTP](#http).
-- **The user in a handler.** A handler doesn't know who asked, and a condition gets no request.
-- **Several servers.** An application has one server, which offers everything that is registered.
+- **An authorization server.** Laravel has Passport; here the application brings its own, and this package does the resource server's part: see [OAuth](#oauth).
+- **Streaming a tool's answer piece by piece.** A tool reports progress and then answers once.
 
-Sampling, elicitation, completion, and resource subscriptions aren't supported either.
+Sampling (asking the client's model to write something) isn't supported; the protocol's newest revision deprecates it.
 
 ## Troubleshooting
 
@@ -424,6 +776,12 @@ Sampling, elicitation, completion, and resource subscriptions aren't supported e
 | "It took longer than 60 seconds and was stopped." | Raise `MCP_TIMEOUT_SECONDS`, or let the tool answer with less |
 | "The answer is larger than … bytes" | Give the tool a filter or a page argument, or raise `MCP_LARGEST_ANSWER` |
 | A new tool doesn't show up in Claude Code | The server is started once per session. Restart it with `/mcp` |
+| A tool isn't there for one token, but for another | It `.requires` an ability the token lacks. `MCP_TOKENS` says what each token may do |
+| `POST /api/mcp` answers `403` | The request names an `Origin` that isn't the application's own. List it in `MCP_ORIGINS` if it is a page of yours |
+| `POST /api/mcp` answers `400` with "Header mismatch" | A client of revision 2026-07-28 has to repeat the revision, the method, and the tool's name in the `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers. A proxy that drops them causes this |
+| "The tool answered with something else than it promised" | The tool's answer doesn't fit its `.output` schema. The log says where |
+| "The answers don't belong to this call, or came too late" | The answer to a question came after 15 minutes, or with other arguments than the question was asked for. Call the tool again |
+| "This was called too often" | The tool's `.limit`, or `MCP_CALLS_PER_MINUTE` |
 
 ## License
 

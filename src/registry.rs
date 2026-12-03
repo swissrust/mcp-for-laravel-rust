@@ -6,6 +6,23 @@ use std::sync::{Arc, RwLock};
 /// What a handler answers with, once it is done.
 pub(crate) type Answer<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
+/// Suggests values for an argument: it gets what was typed so far and the arguments that are
+/// already known, and answers with what could be meant, best first.
+pub(crate) type Completer = Arc<
+    dyn Fn(String, serde_json::Value) -> Pin<Box<dyn Future<Output = Vec<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Whether a caller may use something that needs an ability. Something that needs none is for
+/// everyone the server answers.
+pub(crate) fn is_allowed(requires: Option<&str>, caller: Option<&crate::caller::Caller>) -> bool {
+    match requires {
+        None => true,
+        Some(ability) => caller.is_some_and(|caller| caller.can(ability)),
+    }
+}
+
 /// Decides, each time agents ask, whether something is offered.
 pub(crate) type Condition = Arc<dyn Fn() -> bool + Send + Sync>;
 

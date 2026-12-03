@@ -85,6 +85,42 @@ mcp::resource(
 - The handler gets what stands in the placeholders, and the address as `uri`. An agent chooses those values: parse them, and never build a file path from one.
 - Answer with text, or with `Vec<u8>` for binary content, and set `.mime_type` to match.
 
+## Who may call what
+
+Over HTTP every caller has abilities, from its token. A tool that not everybody may call says what it needs:
+
+```rust
+Tool::new("orders_refund", "Refunds an order.")
+    .writes()
+    .requires("orders.refund")
+    .limit(10, Duration::from_secs(60))
+```
+
+- Give every tool that writes, or that shows something not everybody may see, a `.requires`. A caller without the ability doesn't see the tool at all.
+- `mcp::caller()` in a handler is who calls: `caller.name()` for logs, `caller.can("..")` for finer checks.
+- Tokens and their abilities are in `MCP_TOKENS` (`name=token:ability ability`), or come from the function given to `mcp::authenticate_with`. Never write a token into a committed file.
+- `.limit(times, per)` for tools that are expensive or send something.
+- A part of the tools for a team is an endpoint: `mcp::endpoint(Endpoint::new("support").only(["orders_*"]).requires("support"))`, at `/api/mcp/support`.
+
+## Tools that take long, ask, or promise
+
+- **Progress:** call `mcp::progress(done, Some(total), "What is happening")` in a loop. Nothing else is needed.
+- **Stopping:** a handler is stopped at its next `.await` when the client gives up. Check `mcp::is_cancelled()` only inside long work without an `.await`. Write several changes in one transaction.
+- **Asking the user** before something that can't be undone:
+
+  ```rust
+  match mcp::answer("confirm") {
+      None => Ok(Reply::ask("confirm", Form::new("Delete them?").flag("sure", "Yes"))),
+      Some(Answer::Accepted(form)) if form["sure"] == true => { /* do it */ }
+      Some(_) => Ok(Reply::text("Nothing was deleted.")),
+  }
+  ```
+
+  The handler runs from its start again when the answer comes: change nothing before the question is answered. Never ask for passwords or tokens in a form.
+- **`.output(schema)`** is checked: an answer that doesn't fit fails the call. Keep the schema and the answer in one place, and test the tool.
+- **`.complete("argument", |typed, known| ..)`** on a prompt suggests values while a person types.
+- After something changed that decides what is offered (`.when`), call `mcp::tools_changed()`; after a resource's content changed, `mcp::resource_updated(uri)`.
+
 ## Running
 
 - `laravel mcp:install` writes the packages' skills to `.agents/skills` and adds the server to `.mcp.json` for Claude Code, and for Cursor and VS Code if their directory exists.
@@ -109,3 +145,15 @@ async fn orders_are_counted(_app: Application) {
 ```
 
 `mcp::testing::prompt(name, arguments)` and `mcp::testing::resource(uri)` work the same way. Assert with `assert_ok`, `assert_has_errors`, `assert_see`, and `assert_dont_see`. Take `app` in the test so that the providers have registered what you call.
+
+To test as a caller, or a tool that asks:
+
+```rust
+let support = mcp::testing::client().acting_as(Caller::new("support").allow(["orders.read"]));
+support.tool("orders_refund", json!({ "order": 7 })).await.assert_has_errors();
+
+let sure = mcp::testing::client().answering("confirm", json!({ "sure": true }));
+sure.tool("orders_delete", json!({ "day": "2026-12-03" })).await.assert_ok();
+```
+
+Test every `.requires` from both sides: a caller who has the ability, and one who doesn't.

@@ -1,27 +1,148 @@
 use laravel::config::Section;
 use laravel::console::{Console, command};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::config::McpConfig;
-use crate::server::Server;
+use crate::server::{Exchange, Server};
 
 /// Serve the application's tools, prompts, and resources to an AI agent over standard input and output
 #[command("mcp:serve")]
-pub async fn serve(config: Section<McpConfig>) -> laravel::Result<()> {
-    let server = Server::configured(&config);
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut output = tokio::io::stdout();
+pub async fn serve(
+    /// Serve an endpoint that was added with `mcp::endpoint`, instead of everything.
+    #[arg(long, value_name = "NAME")]
+    endpoint: Option<String>,
+    config: Section<McpConfig>,
+) -> laravel::Result<()> {
+    let Some(endpoint) = crate::endpoint::named(endpoint.as_deref()) else {
+        let names: Vec<String> = crate::endpoints()
+            .iter()
+            .map(|endpoint| endpoint.name().to_owned())
+            .collect();
+        return Err(std::io::Error::other(format!(
+            "There is no such endpoint. There are: {}.",
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(", ")
+            }
+        ))
+        .into());
+    };
+    let server = endpoint.server(&config);
+
+    converse(
+        server,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+/// Answers the lines of a client until it has no more to say. Each request is worked on by
+/// itself, so that a long one doesn't hold up the others, and so that it can be cancelled.
+pub(crate) async fn converse<I, O>(server: Server, input: I, mut output: O) -> laravel::Result<()>
+where
+    I: tokio::io::AsyncBufRead + Unpin,
+    O: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (lines_out, mut written) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        while let Some(line) = written.recv().await {
+            let line = format!("{line}\n");
+            if output.write_all(line.as_bytes()).await.is_err() || output.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // The requests that are being worked on, by their ID, so that the client can cancel them.
+    let running: Arc<Mutex<HashMap<String, Exchange>>> = Arc::default();
+    let context = laravel::context::Context::current();
+    let mut requests = tokio::task::JoinSet::new();
+    let mut listeners = Vec::new();
+    let mut lines = input.lines();
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(answer) = server.answer_line(&line).await {
-            output.write_all(answer.as_bytes()).await?;
-            output.write_all(b"\n").await?;
-            output.flush().await?;
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            let unreadable = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "The message isn't JSON." } });
+            let _ = lines_out.send(unreadable.to_string());
+            continue;
+        };
+        if message["method"] == "notifications/cancelled" {
+            let cancelled = running
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&message["params"]["requestId"].to_string());
+            if let Some(exchange) = cancelled {
+                exchange.cancel();
+            }
+            continue;
         }
+
+        let (exchange, mut notifications) = Exchange::trusted().streaming();
+        if message["method"] == "subscriptions/listen" {
+            listeners.push(exchange.clone());
+        }
+        let id = message
+            .get("id")
+            .filter(|id| !id.is_null())
+            .map(Value::to_string);
+        if let Some(id) = &id {
+            running
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id.clone(), exchange.clone());
+        }
+
+        let (server, lines_out, running) =
+            (server.clone(), lines_out.clone(), Arc::clone(&running));
+        let work = async move {
+            let answering = server.answer_for(message, &exchange);
+            tokio::pin!(answering);
+            let answer = loop {
+                tokio::select! {
+                    answer = &mut answering => break answer,
+                    Some(notification) = notifications.recv() => {
+                        let _ = lines_out.send(notification.to_string());
+                    }
+                }
+            };
+            // What was said just before the answer still comes before it.
+            while let Ok(notification) = notifications.try_recv() {
+                let _ = lines_out.send(notification.to_string());
+            }
+            if let Some(id) = id {
+                running
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&id);
+            }
+            if let Some(answer) = answer {
+                let _ = lines_out.send(answer.to_string());
+            }
+        };
+        match context.clone() {
+            Some(context) => requests.spawn(context.scope(work)),
+            None => requests.spawn(work),
+        };
     }
+
+    // The client has no more to say. What it asked is still answered, as when a file of
+    // requests is piped in; only those that listen for changes would wait forever.
+    for listener in listeners {
+        listener.cancel();
+    }
+    while requests.join_next().await.is_some() {}
+    drop(lines_out);
+    let _ = writer.await;
 
     Ok(())
 }
@@ -202,3 +323,124 @@ async fn add_server(
 
 /// The name agents know the application's server by.
 const SERVER: &str = "app";
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use tokio::io::AsyncReadExt;
+
+    use super::converse;
+    use crate::{Server, Tool};
+
+    const META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+
+    /// What the server writes for the lines a client sends, line by line.
+    async fn conversation(lines: &[String]) -> Vec<Value> {
+        crate::register(
+            Tool::new("stdio_import", "Reports how far it is.").handle(|_| async {
+                crate::progress(1.0, Some(2.0), "Half");
+                crate::progress(2.0, Some(2.0), "Done");
+                Ok(json!("imported"))
+            }),
+        );
+        crate::register(
+            Tool::new("stdio_forever", "Never finishes by itself.").handle(|_| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(json!("finished"))
+            }),
+        );
+
+        let input = lines.join("\n").into_bytes();
+        let (output, mut written) = tokio::io::duplex(64 * 1024);
+        let server = Server::new("Shop", true).only(["stdio_*"]);
+        converse(server, &input[..], output).await.unwrap();
+
+        let mut text = String::new();
+        written.read_to_string(&mut text).await.unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_request_of_a_piped_conversation_is_answered() {
+        let said = conversation(&[
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{META}}}}}"#),
+            String::new(),
+            "this isn't JSON".to_owned(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_owned(),
+        ])
+        .await;
+
+        assert_eq!(said.len(), 3);
+        let by_id = |id: Value| said.iter().find(|line| line["id"] == id).unwrap();
+        assert_eq!(
+            by_id(json!(1))["result"]["supportedVersions"][0],
+            "2026-07-28"
+        );
+        assert_eq!(
+            by_id(json!(2))["result"]["tools"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(by_id(Value::Null)["error"]["code"], -32700);
+    }
+
+    #[tokio::test]
+    async fn progress_is_written_before_the_answer() {
+        let said = conversation(&[
+            r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"stdio_import","_meta":{"progressToken":7}}}"#
+                .to_owned(),
+        ])
+        .await;
+
+        let methods: Vec<&str> = said
+            .iter()
+            .map(|line| line["method"].as_str().unwrap_or("answer"))
+            .collect();
+        assert_eq!(
+            methods,
+            ["notifications/progress", "notifications/progress", "answer"]
+        );
+        assert_eq!(
+            said[0]["params"],
+            json!({ "progressToken": 7, "progress": 1.0, "total": 2.0, "message": "Half" })
+        );
+        assert_eq!(said[2]["result"]["content"][0]["text"], "imported");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_is_stopped_and_not_answered() {
+        let started = std::time::Instant::now();
+        let said = conversation(&[
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stdio_forever"}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5,"reason":"The user gave up"}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"unknown"}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#.to_owned(),
+        ])
+        .await;
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["id"], 6);
+    }
+
+    #[tokio::test]
+    async fn a_listener_ends_when_the_client_has_no_more_to_say() {
+        let said = conversation(&[format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"subscriptions/listen","params":{{{META},"notifications":{{"toolsListChanged":true}}}}}}"#
+        )])
+        .await;
+
+        assert_eq!(
+            said[0]["method"],
+            "notifications/subscriptions/acknowledged"
+        );
+        assert_eq!(
+            said[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            9
+        );
+    }
+}

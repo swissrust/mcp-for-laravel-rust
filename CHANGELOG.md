@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.2.0
+
+Everything from 1.1 works as it did: tools, prompts, and resources need no change. New:
+
+**Who is calling**
+
+- `MCP_TOKENS` gives each client a token of its own, with a name and abilities. `mcp::authenticate_with` lets the application say who a token belongs to: its own users' tokens, or OAuth access tokens.
+- `.requires(ability)` on a tool, a prompt, or a resource offers it only to callers who have the ability. Everybody else is told that there is no such thing.
+- `mcp::caller()` tells a handler who calls it.
+- `.limit(times, per)` on a tool, and `MCP_CALLS_PER_MINUTE` over all tools, limit each caller.
+
+**More than one server**
+
+- `mcp::endpoint` adds a server with its own address (`/api/mcp/<name>`), its own part of the tools, and optionally its own callers. `mcp:serve --endpoint <name>` serves it from the terminal.
+
+**The protocol**
+
+- Revision 2026-07-28 is spoken next to the earlier ones, on the same endpoint: requests that carry their revision themselves, `server/discover`, `resultType`, how long lists may be kept, and the errors and HTTP statuses the revision defines.
+- Lists come page by page (`MCP_PAGE_SIZE`).
+- `.complete(argument, ..)` on a prompt or a resource suggests values while a person types.
+- `mcp::progress(..)` tells the client how far a long tool is. Over HTTP the answer is then a stream of events.
+- A tool is stopped when its client cancels the call or hangs up. `mcp::is_cancelled()` lets a handler ask.
+- `Reply::ask(key, Form)` asks the user something, and `mcp::answer(key)` reads what they did. The server keeps no state for it: a signed text travels with the client, good for 15 minutes and only for the same caller, tool, and arguments.
+- `mcp::tools_changed()`, `prompts_changed()`, `resources_changed()`, and `resource_updated(uri)` tell clients that listen.
+- Over standard input and output, requests are worked on side by side.
+
+**Protection**
+
+- A tool's answer is checked against its `.output` schema. One that doesn't fit isn't passed on.
+- A request from a web page of another site is refused with a `403` (`MCP_ORIGINS` lists pages that may).
+- `GET` and `DELETE` on the endpoint are answered with `405`.
+- With `MCP_AUTHORIZATION_SERVERS`, the endpoint does an OAuth resource server's part: a `401` that says where to get a token, the metadata of RFC 9728, and a `403` that names a missing scope.
+
+**Testing**
+
+- `mcp::testing::client()` is a client that can be somebody (`acting_as`) and whose user answers questions (`answering`, `declining`).
+
+Changed:
+
+- `completion/complete` is now answered instead of refused as an unknown method.
+- The log line of a tool call also names the caller.
+
 ## 1.1.1
 
 - Fixed: since 1.1.0, a handler ran outside the application's context, so a tool that reached the container, the configuration, or the database failed with "It failed unexpectedly". Handlers run inside the application again. Update from 1.1.0.

@@ -18,22 +18,34 @@
 //! `laravel mcp:serve` serves them over standard input and output, which is how Claude Code
 //! starts a server on your machine. With `MCP_TOKEN` set, `POST /api/mcp` serves them over HTTP.
 
+mod call;
+mod caller;
 mod commands;
 mod config;
+mod endpoint;
 mod http;
+mod limit;
+mod notify;
 mod prompt;
+mod protocol;
 mod provider;
 mod registry;
 mod reply;
 mod resource;
+mod schema;
 mod server;
+mod state;
 pub mod testing;
 mod tool;
 
+pub use call::{Answer, Form, answer, caller, can_ask, is_cancelled, progress};
+pub use caller::{Caller, authenticate_with};
 pub use config::McpConfig;
+pub use endpoint::{Endpoint, endpoint, endpoints};
+pub use notify::{prompts_changed, resource_updated, resources_changed, tools_changed};
 pub use prompt::{Message, Prompt, prompt, prompts};
 pub use provider::McpServiceProvider;
 pub use reply::Reply;
 pub use resource::{Body, Resource, resource, resources};
-pub use server::Server;
+pub use server::{Exchange, Server};
 pub use tool::{Tool, register, skill, skills, tools};

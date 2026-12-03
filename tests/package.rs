@@ -291,7 +291,7 @@ async fn a_notification_gets_no_answer_and_an_unknown_method_an_error(app: Appli
 
     let answer = ask(
         &app,
-        json!({ "jsonrpc": "2.0", "id": 8, "method": "completion/complete" }),
+        json!({ "jsonrpc": "2.0", "id": 8, "method": "logging/setLevel" }),
     )
     .await;
     assert_eq!(answer["error"]["code"], -32601);

@@ -20,6 +20,7 @@ pub struct Reply {
     structured: Option<Value>,
     failed: bool,
     meta: Option<Value>,
+    asks: Vec<(String, Value)>,
 }
 
 impl Reply {
@@ -65,6 +66,7 @@ impl Reply {
         self.failed |= other.failed;
         self.structured = self.structured.or(other.structured);
         self.meta = self.meta.or(other.meta);
+        self.asks.extend(other.asks);
         self
     }
 
@@ -83,6 +85,46 @@ impl Reply {
         self
     }
 
+    /// Asks the user something instead of answering: the client shows the form, and calls the
+    /// tool again with what the user did. Read that with [`mcp::answer`](crate::answer) under
+    /// the same key.
+    ///
+    /// ```
+    /// use mcp::{Form, Reply};
+    ///
+    /// let reply = Reply::ask("confirm", Form::new("Delete 3 orders?").flag("sure", "Yes, delete them"));
+    ///
+    /// assert!(reply.is_question());
+    /// ```
+    ///
+    /// The tool runs again from its start when the answer comes, so do nothing that changes
+    /// something before the question is answered. Not every client can ask its user; see
+    /// [`mcp::can_ask`](crate::can_ask).
+    pub fn ask(key: &str, form: crate::call::Form) -> Self {
+        Self {
+            content: Vec::new(),
+            structured: None,
+            failed: false,
+            meta: None,
+            asks: vec![(key.to_owned(), form.into_request())],
+        }
+    }
+
+    /// Whether the reply asks the user something instead of answering.
+    pub fn is_question(&self) -> bool {
+        !self.asks.is_empty()
+    }
+
+    /// The questions, by their key.
+    pub(crate) fn questions(&self) -> &[(String, Value)] {
+        &self.asks
+    }
+
+    /// The structured data, when the reply has some.
+    pub(crate) fn structured_content(&self) -> Option<&Value> {
+        self.structured.as_ref()
+    }
+
     /// Whether the reply tells of an error.
     pub fn is_error(&self) -> bool {
         self.failed
@@ -94,6 +136,7 @@ impl Reply {
             structured: None,
             failed,
             meta: None,
+            asks: Vec::new(),
         }
     }
 
