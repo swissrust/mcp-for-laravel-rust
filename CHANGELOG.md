@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Fixed: since 1.1.0, a handler ran outside the application's context, so a tool that reached the container, the configuration, or the database failed with "It failed unexpectedly". Handlers run inside the application again. Update from 1.1.0.
+
 ## 1.1.0
 
 Everything from 1.0 works as it did. New:

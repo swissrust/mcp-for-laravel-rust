@@ -293,7 +293,12 @@ impl Server {
         T: Send + 'static,
         F: Future<Output = Result<T, String>> + Send + 'static,
     {
-        let mut task = tokio::spawn(work);
+        // The task keeps the application's context, so a handler still reaches the container,
+        // the configuration, and the database.
+        let mut task = match laravel::context::Context::current() {
+            Some(context) => tokio::spawn(context.scope(work)),
+            None => tokio::spawn(work),
+        };
 
         match tokio::time::timeout(self.timeout, &mut task).await {
             Ok(Ok(answer)) => answer,

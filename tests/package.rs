@@ -89,6 +89,13 @@ fn configured(envs: &[(&'static str, &'static str)]) -> Application {
             .handle(|_| async { Ok("beta") }),
     );
     mcp::register(Tool::new("not a name", "Has a name no client accepts."));
+    mcp::register(
+        Tool::new(
+            "app_name",
+            "The application's name, from its configuration.",
+        )
+        .handle(|_| async { Ok(laravel::config::config().app.name.clone()) }),
+    );
 
     mcp::prompt(
         Prompt::new(
@@ -743,4 +750,15 @@ async fn a_resource_is_read_at_its_address(app: Application) {
         .await
         .assert_has_errors()
         .assert_dont_see("Order");
+}
+
+#[laravel::test(app = create)]
+async fn a_handler_runs_inside_the_application(app: Application) {
+    mcp::testing::tool("app_name", json!({}))
+        .await
+        .assert_ok()
+        .assert_see("Shop");
+
+    let answer = ask(&app, call(1, "app_name", json!({}))).await;
+    assert_eq!(answer["result"]["content"][0]["text"], "Shop");
 }
