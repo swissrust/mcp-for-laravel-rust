@@ -4,8 +4,7 @@ use laravel::foundation::ServiceProvider;
 
 use crate::config::{McpConfig, SHORTEST_TOKEN};
 
-/// Registers the `mcp:serve` and `mcp:tools` commands, and with `MCP_TOKEN` set, the HTTP
-/// endpoint.
+/// Registers the `mcp:*` commands, and with `MCP_TOKEN` set, the HTTP endpoint.
 ///
 /// ```no_run
 /// use laravel::Application;

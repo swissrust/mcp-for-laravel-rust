@@ -34,12 +34,7 @@ pub async fn authorize(
 
 /// `POST /api/mcp`: answers one message, for clients that reach the application over HTTP.
 pub async fn handle(config: Section<McpConfig>, Json(message): Json<Value>) -> Response {
-    let server = Server::new(
-        laravel::config::config().app.name.clone(),
-        config.allow_writes,
-    );
-
-    match server.answer(message).await {
+    match Server::configured(&config).answer(message).await {
         Some(answer) => Response::new(answer.to_string())
             .with_header("content-type", "application/json")
             .with_header("cache-control", "no-store"),

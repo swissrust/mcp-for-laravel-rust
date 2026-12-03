@@ -20,6 +20,17 @@ pub struct McpConfig {
     /// Whether tools that change something are offered. Off, agents can only read.
     #[env("MCP_ALLOW_WRITES", default = false)]
     pub allow_writes: bool,
+    /// What the server is for and how to use it, in a few sentences. Clients hand it to the
+    /// model when they connect.
+    #[env("MCP_INSTRUCTIONS")]
+    pub instructions: Option<String>,
+    /// How many seconds a tool, prompt, or resource may take before it is stopped.
+    #[env("MCP_TIMEOUT_SECONDS", default = 60)]
+    pub timeout_seconds: u64,
+    /// How many bytes one answer may hold. A larger one is replaced by a message that tells
+    /// the agent to ask for less.
+    #[env("MCP_LARGEST_ANSWER", default = 1_048_576)]
+    pub largest_answer: usize,
 }
 
 /// The configuration holds secrets, so its debug form names none of its values.

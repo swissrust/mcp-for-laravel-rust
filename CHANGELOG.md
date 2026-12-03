@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.1.0
+
+Everything from 1.0 works as it did. New:
+
+**Prompts and resources**
+
+- `mcp::prompt` offers a `Prompt`: a ready-made instruction with arguments, which a person picks in their client.
+- `mcp::resource` offers a `Resource`: something an agent reads as context, as text or as bytes. With `{placeholders}` in its address it is a template for many.
+- The server tells clients what it is for with `MCP_INSTRUCTIONS`.
+
+**Tools**
+
+- A handler can answer with a `Reply`: several pieces, images, audio, structured data next to its own text, and metadata. JSON and texts still work.
+- `handle_with` reads the arguments into a type of yours.
+- New arguments: `integer`, `optional_integer`, `choice`, `optional_choice`.
+- Arguments are checked against their type and their choices before the handler runs. Before, only missing arguments were found.
+- `title`, `output` for the shape of the answer, `meta`, and the hints `destructive`, `only_adds`, `idempotent`, and `closed_world`.
+- `when` offers a tool, prompt, or resource only while a condition holds.
+
+**Protection**
+
+- A handler is stopped after `MCP_TIMEOUT_SECONDS` (60).
+- An answer larger than `MCP_LARGEST_ANSWER` (1 MiB) is replaced by a message that tells the agent to ask for less.
+- A handler that panics fails its own call, not the server.
+- Every tool call is logged with target `mcp`: the tool, whether it writes, whether it failed, and how long it took.
+- A tool whose name clients wouldn't accept isn't registered, and the log says so.
+
+**Working with it**
+
+- `mcp::testing` calls tools, prompts, and resources in tests, with `assert_ok`, `assert_has_errors`, and `assert_see`.
+- `mcp:inspector` opens the MCP Inspector on the application.
+- `mcp:install` also sets up Cursor and VS Code when the application has their directory.
+- `mcp:tools` lists prompts and resources too.
+- The server speaks protocol version `2025-11-25` as well.
+
 ## 1.0.1
 
 Hardening from an audit of the package, and the first version numbered as stable. The audit found no vulnerability here.

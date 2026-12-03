@@ -5,13 +5,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::config::McpConfig;
 use crate::server::Server;
 
-/// Serve the application's tools to an AI agent over standard input and output
+/// Serve the application's tools, prompts, and resources to an AI agent over standard input and output
 #[command("mcp:serve")]
 pub async fn serve(config: Section<McpConfig>) -> laravel::Result<()> {
-    let server = Server::new(
-        laravel::config::config().app.name.clone(),
-        config.allow_writes,
-    );
+    let server = Server::configured(&config);
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut output = tokio::io::stdout();
 
@@ -29,31 +26,96 @@ pub async fn serve(config: Section<McpConfig>) -> laravel::Result<()> {
     Ok(())
 }
 
-/// List the tools AI agents are offered
+/// List the tools, prompts, and resources AI agents are offered
 #[command("mcp:tools")]
 pub async fn tools(config: Section<McpConfig>, console: &mut Console) {
-    let all = crate::tools();
-    if all.is_empty() {
-        console.warn("No tools are registered.");
+    let tools = crate::tools();
+    let prompts = crate::prompts();
+    let resources = crate::resources();
+    if tools.is_empty() && prompts.is_empty() && resources.is_empty() {
+        console.warn("No tools, prompts, or resources are registered.");
         return;
     }
 
-    let rows: Vec<[String; 2]> = all
-        .iter()
-        .map(|tool| {
-            let offered = match (tool.changes_something(), config.allow_writes) {
-                (false, _) => "reads",
-                (true, true) => "writes",
-                (true, false) => "writes, off (MCP_ALLOW_WRITES)",
-            };
-            [tool.name().to_owned(), offered.to_owned()]
-        })
-        .collect();
+    if !tools.is_empty() {
+        let rows: Vec<[String; 2]> = tools
+            .iter()
+            .map(|tool| {
+                let offered = match (
+                    tool.is_offered(),
+                    tool.changes_something(),
+                    config.allow_writes,
+                ) {
+                    (false, _, _) => "off (its own condition)",
+                    (true, false, _) => "reads",
+                    (true, true, true) => "writes",
+                    (true, true, false) => "writes, off (MCP_ALLOW_WRITES)",
+                };
+                [tool.name().to_owned(), offered.to_owned()]
+            })
+            .collect();
+        console.table(["Tool", "Offered"], rows);
+    }
 
-    console.table(["Tool", "Offered"], rows);
+    if !prompts.is_empty() {
+        let rows: Vec<[String; 2]> = prompts
+            .iter()
+            .map(|prompt| [prompt.name().to_owned(), offered(prompt.is_offered())])
+            .collect();
+        console.table(["Prompt", "Offered"], rows);
+    }
+
+    if !resources.is_empty() {
+        let rows: Vec<[String; 3]> = resources
+            .iter()
+            .map(|resource| {
+                [
+                    resource.name().to_owned(),
+                    resource.address().to_owned(),
+                    offered(resource.is_offered()),
+                ]
+            })
+            .collect();
+        console.table(["Resource", "Address", "Offered"], rows);
+    }
 }
 
-/// Set the application up for AI agents: the skills of its packages, and the server for Claude Code
+fn offered(is_offered: bool) -> String {
+    if is_offered {
+        "yes"
+    } else {
+        "off (its own condition)"
+    }
+    .to_owned()
+}
+
+/// Open the MCP Inspector on the application's server, to try its tools by hand
+#[command("mcp:inspector")]
+pub async fn inspector(console: &mut Console) -> laravel::Result<()> {
+    let application = std::env::current_exe()?;
+    console.line("Starting the MCP Inspector with npx. It serves this application over standard input and output:");
+    console.line(format!("  {} mcp:serve", application.display()));
+
+    let status = tokio::process::Command::new("npx")
+        .arg("--yes")
+        .arg("@modelcontextprotocol/inspector")
+        .arg(&application)
+        .arg("mcp:serve")
+        .status()
+        .await
+        .map_err(|error| {
+            std::io::Error::other(format!(
+                "npx couldn't be started, is Node.js installed? {error}"
+            ))
+        })?;
+    if !status.success() {
+        return Err(std::io::Error::other("The MCP Inspector stopped with an error.").into());
+    }
+
+    Ok(())
+}
+
+/// Set the application up for AI agents: the skills of its packages, and the server for Claude Code, Cursor, and VS Code
 #[command("mcp:install")]
 pub async fn install(console: &mut Console) -> laravel::Result<()> {
     let base = laravel::config::config().app.base_path.clone();
@@ -76,33 +138,64 @@ pub async fn install(console: &mut Console) -> laravel::Result<()> {
         console.line(format!("Skill written: .agents/skills/{name}/SKILL.md"));
     }
 
-    let path = base.join(".mcp.json");
+    let server =
+        serde_json::json!({ "command": "cargo", "args": ["run", "--quiet", "--", "mcp:serve"] });
+    add_server(&base, ".mcp.json", "mcpServers", server.clone(), console).await?;
+    // Other editors are set up when the application already has their directory.
+    if base.join(".cursor").is_dir() {
+        add_server(
+            &base,
+            ".cursor/mcp.json",
+            "mcpServers",
+            server.clone(),
+            console,
+        )
+        .await?;
+    }
+    if base.join(".vscode").is_dir() {
+        let mut server = server;
+        server["type"] = serde_json::json!("stdio");
+        add_server(&base, ".vscode/mcp.json", "servers", server, console).await?;
+    }
+
+    console.success("Open the application in Claude Code and allow the server. Its tools are listed by `mcp:tools`.");
+
+    Ok(())
+}
+
+/// Adds the server to a client's settings file, and keeps what is there.
+async fn add_server(
+    base: &std::path::Path,
+    file: &str,
+    key: &str,
+    server: serde_json::Value,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let path = base.join(file);
     let mut settings: serde_json::Value = match tokio::fs::read(&path).await {
         Ok(existing) => serde_json::from_slice(&existing).map_err(|error| {
             std::io::Error::other(format!(
-                ".mcp.json isn't valid JSON, and was left alone: {error}"
+                "{file} isn't valid JSON, and was left alone: {error}"
             ))
         })?,
         Err(_) => serde_json::json!({}),
     };
     if !settings.is_object() {
-        return Err(
-            std::io::Error::other(".mcp.json isn't a JSON object, and was left alone.").into(),
-        );
+        return Err(std::io::Error::other(format!(
+            "{file} isn't a JSON object, and was left alone."
+        ))
+        .into());
     }
-    if !settings["mcpServers"].is_object() {
-        settings["mcpServers"] = serde_json::json!({});
+    if !settings[key].is_object() {
+        settings[key] = serde_json::json!({});
     }
-    settings["mcpServers"][SERVER] =
-        serde_json::json!({ "command": "cargo", "args": ["run", "--quiet", "--", "mcp:serve"] });
+    settings[key][SERVER] = server;
     tokio::fs::write(
         &path,
         serde_json::to_string_pretty(&settings).unwrap_or_default() + "\n",
     )
     .await?;
-    console.line(format!("Server `{SERVER}` written: .mcp.json"));
-
-    console.success("Open the application in Claude Code and allow the server. Its tools are listed by `mcp:tools`.");
+    console.line(format!("Server `{SERVER}` written: {file}"));
 
     Ok(())
 }
