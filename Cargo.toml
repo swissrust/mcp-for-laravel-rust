@@ -1,6 +1,6 @@
 [package]
 name = "mcp-for-laravel-rust"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.99"
 description = "A Model Context Protocol server for Laravel for Rust applications: give Claude Code and other AI agents tools, prompts, and resources that run inside your application, over stdio or HTTP."
@@ -15,7 +15,7 @@ include = ["src/**", "skills/**", "Cargo.toml", "README.md", "LICENSE.md", "CHAN
 name = "mcp"
 
 [dependencies]
-laravel-rust = { version = "0.1", default-features = false }
+laravel-rust = { version = "0.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

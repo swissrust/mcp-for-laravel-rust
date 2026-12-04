@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.0
+
+- Needs Laravel for Rust 0.2. An application on Laravel for Rust 0.1 stays on version 1 of this package. Nothing else changes: no code or configuration of an application needs to be touched for this package.
+
 ## 1.2.0
 
 Everything from 1.1 works as it did: tools, prompts, and resources need no change. New:
